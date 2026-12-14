@@ -115,7 +115,86 @@ pub fn strict_upper_bound_n(problem: &Problem) -> usize {
         return 0;
     }
     let dilated_sheet = (problem.length + 1.0) * (problem.width + 1.0);
-    (dilated_sheet / dilated_set_area).floor() as usize
+    let area_ub = (dilated_sheet / dilated_set_area).floor() as usize;
+    area_ub.min(compute_geometric_upper_bound(problem, area_ub))
+}
+
+/// Task 7a: Mathematically strict geometric upper bound combining:
+/// 1. Exact circle-in-strip pitch theorem: for any circle of radius `R` where
+///    `2*R + g_eff > W - 2*R`, consecutive circle centers in `[R, W - R]` must satisfy
+///    `|x_i - x_j| >= sqrt((2*R + g_eff)^2 - (W - 2*R)^2)`, yielding an airtight upper bound
+///    on the total number of copies of that circle (and therefore on `n = floor(max_copies / qty)`).
+/// 2. Rotating-calipers minimum width `min_caliper_width` check (`w_min > W + 2*eps => n = 0`).
+pub fn compute_geometric_upper_bound(problem: &Problem, area_ub: usize) -> usize {
+    let mut ub = area_ub;
+    let l = problem.length;
+    let w = problem.width;
+    let eps = problem.constraints.epsilon;
+    let g_eff = (problem.constraints.gap - eps).max(0.0);
+
+    for spec in &problem.pieces {
+        if spec.quantity == 0 {
+            continue;
+        }
+        match &spec.shape {
+            Shape::Circle { radius } => {
+                let r = *radius;
+                let diam = 2.0 * r;
+                if diam > w + 2.0 * eps || diam > l + 2.0 * eps {
+                    return 0;
+                }
+                let max_dy = (w + 2.0 * eps - diam).max(0.0);
+                let min_dist = diam + g_eff;
+                if min_dist > max_dy + 1e-9 {
+                    let dx = (min_dist * min_dist - max_dy * max_dy).sqrt();
+                    if dx > 1e-9 {
+                        let usable_l = (l + 2.0 * eps - diam).max(0.0);
+                        let max_copies = 1 + ((usable_l / dx) + 1e-9).floor() as usize;
+                        ub = ub.min(max_copies / spec.quantity);
+                    }
+                }
+            }
+            Shape::Polygon { vertices } => {
+                let hull = convex_hull(vertices);
+                let w_min = min_caliper_width(&hull);
+                if w_min > w.max(l) + 2.0 * eps {
+                    return 0;
+                }
+            }
+        }
+    }
+    ub
+}
+
+/// Exact minimum caliper width of a convex hull (O(H^2) for small hulls, exact across all hull edges).
+pub fn min_caliper_width(hull: &[Vec2]) -> f64 {
+    let m = hull.len();
+    if m < 3 {
+        return 0.0;
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..m {
+        let a = hull[i];
+        let b = hull[(i + 1) % m];
+        let e = b - a;
+        let len = e.norm();
+        if len <= 1e-12 {
+            continue;
+        }
+        let nx = -e.y / len;
+        let ny = e.x / len;
+        let mut max_d = 0.0_f64;
+        for &p in hull {
+            let d = ((p.x - a.x) * nx + (p.y - a.y) * ny).abs();
+            if d > max_d {
+                max_d = d;
+            }
+        }
+        if max_d < best {
+            best = max_d;
+        }
+    }
+    if best.is_finite() { best } else { 0.0 }
 }
 
 /// Fast single-piece feasibility test for n = 0 detection in < 1 ms:

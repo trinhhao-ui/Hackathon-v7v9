@@ -13,17 +13,20 @@ ENV RUSTFLAGS=${RUSTFLAGS}
 
 WORKDIR /build/fabric-nest
 
-# Cache dependencies separately from source changes
-COPY fabric-nest/Cargo.toml fabric-nest/Cargo.lock* ./
+# Cache dependencies separately from source changes (100% offline vendored build)
+COPY fabric-nest/Cargo.toml fabric-nest/Cargo.lock ./
+COPY fabric-nest/.cargo ./.cargo
+COPY fabric-nest/crates ./crates
+COPY fabric-nest/vendor ./vendor
 RUN mkdir src \
     && echo "pub const DEFAULT_TIME_LIMIT_SECS: f64 = 105.0;" > src/lib.rs \
     && echo "fn main() {}" > src/main.rs \
-    && cargo build --release \
+    && cargo build --release --locked --offline \
     && rm -rf src
 
 # Build actual library & solver binary (opt-level=3, fat LTO, codegen-units=1)
 COPY fabric-nest/src ./src
-RUN touch src/lib.rs src/main.rs && cargo build --release --locked
+RUN touch src/lib.rs src/main.rs && cargo build --release --locked --offline
 
 # ==============================================================================
 # Stage 2: Minimal offline runtime with `fabric-nest` + Python 3 tools

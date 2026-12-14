@@ -4730,6 +4730,7 @@ mod tests {
                 time_limit_secs: 6.0,
                 seed: 42,
                 early_stop: false,
+                target_sets: None,
             },
         );
         let rep = verify_solution(&prob, &outcome.solution);

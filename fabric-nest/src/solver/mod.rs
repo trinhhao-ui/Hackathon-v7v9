@@ -8,9 +8,12 @@ pub mod constructive;
 pub mod lattice;
 pub mod loss;
 pub mod pair;
+pub mod sota_bridge;
+pub mod sota_workers;
 pub mod sparrow;
 pub mod strip_pack;
 pub mod strip_pack_v9;
+pub mod thread_budget;
 pub mod tiling;
 
 use std::time::{Duration, Instant};
@@ -46,6 +49,8 @@ pub struct SolveConfig {
     /// the level with fresh RNG seeds and rotated lattice seeds. Ranking is by total WA, and time only breaks
     /// exact ties, so idle seconds have no value. `true` restores the V7-V10 stagnation early stop.
     pub early_stop: bool,
+    /// Optional Final-round `--mode min-length --target-sets <N>` target set count.
+    pub target_sets: Option<usize>,
 }
 
 impl Default for SolveConfig {
@@ -54,6 +59,7 @@ impl Default for SolveConfig {
             time_limit_secs: crate::DEFAULT_TIME_LIMIT_SECS,
             seed: 2026_1211,
             early_stop: false,
+            target_sets: None,
         }
     }
 }
@@ -788,6 +794,13 @@ pub(crate) fn layout_used_max_x(instances: &[PlacedInstance]) -> f64 {
 /// Anytime snapshot of the best VERIFIED solution of the current `solve_problem` call; `main`'s watchdog
 /// writes it if the solver overruns its hard cap or panics.
 static BEST_SNAPSHOT: std::sync::Mutex<Option<(usize, Solution)>> = std::sync::Mutex::new(None);
+static GLOBAL_BEST_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns the highest verified `n` published so far in the current `solve_problem` call.
+#[inline]
+pub fn global_best_n() -> usize {
+    GLOBAL_BEST_N.load(std::sync::atomic::Ordering::Acquire)
+}
 
 fn snapshot_guard() -> std::sync::MutexGuard<'static, Option<(usize, Solution)>> {
     BEST_SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner())
@@ -795,6 +808,7 @@ fn snapshot_guard() -> std::sync::MutexGuard<'static, Option<(usize, Solution)>>
 
 /// Records `sol` (already verified valid with `n` sets) if it beats the current snapshot.
 pub fn publish_best(n: usize, sol: &Solution) {
+    GLOBAL_BEST_N.fetch_max(n, std::sync::atomic::Ordering::AcqRel);
     let mut g = snapshot_guard();
     if g.as_ref().is_none_or(|(bn, _)| n > *bn) {
         *g = Some((n, sol.clone()));
@@ -819,9 +833,14 @@ pub fn try_take_best_snapshot() -> Option<(usize, Solution)> {
 pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
     let start = Instant::now();
     *snapshot_guard() = None;
-    // Guard the official 120s hard exam cutoff (< 110s soft cap) so final verification + JSON output never overrun 120s
+    GLOBAL_BEST_N.store(0, std::sync::atomic::Ordering::Release);
+    // Guard hard cutoffs so thread join + final verification + JSON output never overrun `--time-limit`:
+    // - Official 120s exam: 109.0s soft cap
+    // - Any >= 10s run (e.g. 30s benchmark): reserve 1.4s margin so wall time stays strictly <= time_limit
     let safe_secs = if cfg.time_limit_secs > 109.0 && cfg.time_limit_secs <= 120.5 {
         109.0
+    } else if cfg.time_limit_secs >= 10.0 {
+        (cfg.time_limit_secs - 1.4).max(1.0)
     } else {
         cfg.time_limit_secs.max(0.2)
     };
@@ -844,12 +863,54 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         };
     }
 
+    // Final-round `--mode min-length --target-sets <N>`: pack exact `target_n` sets with minimum strip length.
+    if let Some(target_n) = cfg.target_sets {
+        if target_n > 0 && target_n <= prep.n_max_strict {
+            let sota_threads = num_threads.min(6).max(1);
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if let Some((_insts, sol)) = sota_workers::run_sota_full_sheet(
+                &prep,
+                target_n,
+                sota_threads,
+                cfg.seed,
+                deadline,
+                stop,
+            ) {
+                let rep = verify_solution(problem, &sol);
+                if rep.valid && rep.n == target_n {
+                    publish_best(rep.n, &sol);
+                    return SolveOutcome {
+                        solution: sol,
+                        n: rep.n,
+                        n_stage1: 0,
+                        n_max_strict: prep.n_max_strict,
+                        waste_area: rep.waste_area,
+                        utilization: rep.utilization,
+                        elapsed_secs: start.elapsed().as_secs_f64(),
+                    };
+                }
+            }
+        }
+    }
+
+    let est_n = ((prep.n_max_strict as f64) * 0.85).round().max(1.0) as usize;
+    let est_pieces = est_n.saturating_mul(prep.pieces_per_set);
+    let early_budget = thread_budget::ThreadBudget::split(
+        num_threads,
+        est_pieces,
+        safe_secs >= 10.0 && !cfg.early_stop && prep.n_max_strict >= 4,
+    );
+
+    let run_v11_pipeline = |hub: Option<&sota_workers::SotaRaceHub>| -> (Solution, usize) {
     let mut best_sol = Solution::empty();
     let mut best_insts: Vec<PlacedInstance> = Vec::new();
     let mut best_n = 0usize;
     let mut best_used_max_x = f64::INFINITY;
+    let mut seed_pool = sota_workers::DiverseSeedPool::new();
 
     let consider_stage1_cand = |cand: Vec<PlacedInstance>,
+                                family: sota_workers::SeedFamily,
+                                seed_pool: &mut sota_workers::DiverseSeedPool,
                                 best_n: &mut usize,
                                 best_used_max_x: &mut f64,
                                 best_sol: &mut Solution,
@@ -859,7 +920,7 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         }
         let n_cand = cand.len() / prep.pieces_per_set;
         let cand_max_x = layout_used_max_x(&cand);
-        if n_cand > *best_n || (n_cand == *best_n && cand_max_x + 1e-3 < *best_used_max_x) {
+        if n_cand >= *best_n && (n_cand > *best_n || cand_max_x + 1e-3 < *best_used_max_x || seed_pool.seeds().len() < 3) {
             let sol = instances_to_solution(&prep, &cand);
             let rep = verify_solution(problem, &sol);
             if !rep.valid && std::env::var_os("FABRIC_NEST_TRACE").is_some() {
@@ -869,15 +930,16 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
                     rep.errors.first()
                 );
             }
-            if rep.valid
-                && (rep.n > *best_n || (rep.n == *best_n && cand_max_x + 1e-3 < *best_used_max_x))
-            {
-                *best_n = rep.n;
-                *best_used_max_x = cand_max_x;
-                publish_best(rep.n, &sol);
-                *best_sol = sol;
-                *best_insts = cand;
-            } else if !rep.valid {
+            if rep.valid {
+                seed_pool.record(family, rep.n, cand.clone());
+                if rep.n > *best_n || (rep.n == *best_n && cand_max_x + 1e-3 < *best_used_max_x) {
+                    *best_n = rep.n;
+                    *best_used_max_x = cand_max_x;
+                    publish_best(rep.n, &sol);
+                    *best_sol = sol;
+                    *best_insts = cand;
+                }
+            } else if n_cand > *best_n || (n_cand == *best_n && cand_max_x + 1e-3 < *best_used_max_x) {
                 // Repair instead of Reject: try short local Sparrow repair (350 ms) on near-valid Stage 1 layouts
                 if let Some((rep_insts, rep_sol)) = sparrow::repair_near_valid_layout(
                     &prep,
@@ -886,6 +948,7 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
                     Duration::from_millis(350),
                     deadline,
                 ) {
+                    seed_pool.record(family, n_cand, rep_insts.clone());
                     let rep_max_x = layout_used_max_x(&rep_insts);
                     if n_cand > *best_n
                         || (n_cand == *best_n && rep_max_x + 1e-3 < *best_used_max_x)
@@ -946,11 +1009,16 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
     }
     consider_stage1_cand(
         lattice_cand,
+        sota_workers::SeedFamily::ClassicV9,
+        &mut seed_pool,
         &mut best_n,
         &mut best_used_max_x,
         &mut best_sol,
         &mut best_insts,
     );
+    if let Some(h) = hub {
+        h.notify_stage1c(best_n);
+    }
 
     // --- STAGE 1C-ORTH (W5): Dedicated Pure-Orthogonal Flat-Seam Safety Floor ---
     // Guarantees zero-shear 0/90-deg MBR variants are always evaluated head-to-head against tilted bands.
@@ -968,6 +1036,8 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         ) {
             consider_stage1_cand(
                 orth_cand,
+                sota_workers::SeedFamily::ExtendedV10,
+                &mut seed_pool,
                 &mut best_n,
                 &mut best_used_max_x,
                 &mut best_sol,
@@ -1012,6 +1082,8 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
             }
             consider_stage1_cand(
                 jostle_cand,
+                sota_workers::SeedFamily::SkylineJostle,
+                &mut seed_pool,
                 &mut best_n,
                 &mut best_used_max_x,
                 &mut best_sol,
@@ -1045,6 +1117,8 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         for cand in tiling_candidates {
             consider_stage1_cand(
                 cand,
+                sota_workers::SeedFamily::ExtendedV10,
+                &mut seed_pool,
                 &mut best_n,
                 &mut best_used_max_x,
                 &mut best_sol,
@@ -1086,6 +1160,8 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         {
             consider_stage1_cand(
                 glob_insts,
+                sota_workers::SeedFamily::ExtendedV10,
+                &mut seed_pool,
                 &mut best_n,
                 &mut best_used_max_x,
                 &mut best_sol,
@@ -1116,6 +1192,8 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         ) {
             consider_stage1_cand(
                 appended,
+                sota_workers::SeedFamily::ExtendedV10,
+                &mut seed_pool,
                 &mut best_n,
                 &mut best_used_max_x,
                 &mut best_sol,
@@ -1125,6 +1203,9 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
     }
 
     let n_stage1 = best_n;
+    if let Some(h) = hub {
+        h.notify_stage1_done(best_n, &seed_pool);
+    }
     if std::env::var_os("FABRIC_NEST_TRACE").is_some() {
         eprintln!(
             "[trace] stage1 n={} (n_max_strict={}, used_max_x={:.1}) at {:.2}s",
@@ -1135,7 +1216,7 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         );
     }
 
-    // --- STAGE 2: Multi-threaded Sparrow Overlap Minimization + Strip-Shrink + Periodic Block + LatticeSeed ---
+    // --- STAGE 2: V11 Portfolio (runs inside isolated `v11_threads` pool when racing SOTA) ---
     if best_n < prep.n_max_strict && !huge(best_n) && Instant::now() + Duration::from_millis(80) < deadline {
         let (s2_sol, _s2_n) = sparrow::run_stage2_portfolio(
             &prep,
@@ -1149,6 +1230,46 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
         );
         best_sol = s2_sol;
     }
+    (best_sol, n_stage1)
+    };
+
+    let (best_sol, n_stage1) = if early_budget.sota_threads > 0 {
+        let hub = sota_workers::SotaRaceHub::new(0);
+        let (v11_sol, n_s1) = std::thread::scope(|s| {
+            let sota_handle = s.spawn(|| {
+                sota_workers::run_sota_early_campaign(
+                    &prep,
+                    &hub,
+                    early_budget.sota_threads,
+                    cfg.seed,
+                    deadline,
+                );
+            });
+            let v11_out = match rayon::ThreadPoolBuilder::new()
+                .num_threads(early_budget.v11_threads)
+                .build()
+            {
+                Ok(pool) => pool.install(|| run_v11_pipeline(Some(&hub))),
+                Err(_) => run_v11_pipeline(Some(&hub)),
+            };
+            hub.stop_all.store(true, std::sync::atomic::Ordering::Release);
+            let _ = sota_handle.join();
+            v11_out
+        });
+        let v11_n = verify_solution(problem, &v11_sol).n;
+        let final_sol = if let Some((sota_n, _sota_insts, sota_sol)) = hub.take_winner() {
+            if sota_n > v11_n {
+                sota_sol
+            } else {
+                v11_sol
+            }
+        } else {
+            v11_sol
+        };
+        (final_sol, n_s1)
+    } else {
+        run_v11_pipeline(None)
+    };
 
     // Final independent safety audit
     let final_rep = verify_solution(problem, &best_sol);
@@ -1192,6 +1313,7 @@ mod tests {
                 time_limit_secs: 2.0,
                 seed: 1,
                 early_stop: false,
+                target_sets: None,
             },
         );
         assert_eq!(out0.n, 0);
@@ -1210,6 +1332,7 @@ mod tests {
                 time_limit_secs: 4.0,
                 seed: 7,
                 early_stop: false,
+                target_sets: None,
             },
         );
         assert!(out_diag.n >= 1, "expected >= 1 diagonal beam, got {}", out_diag.n);
@@ -1229,6 +1352,7 @@ mod tests {
                 time_limit_secs: 2.5,
                 seed: 42,
                 early_stop: false,
+                target_sets: None,
             },
         );
         assert!(out_spec.n >= 350, "expected >= 350 sets, got {}", out_spec.n);
@@ -1257,6 +1381,7 @@ mod tests {
                         time_limit_secs: 6.0,
                         seed: 5,
                         early_stop,
+                        target_sets: None,
                     },
                 )
             });

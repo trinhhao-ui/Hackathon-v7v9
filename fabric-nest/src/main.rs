@@ -3,6 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use fabric_nest::io::{read_problem, read_solution, write_solution};
 use fabric_nest::model::Solution;
 use fabric_nest::solver::{solve_problem, take_best_snapshot, try_take_best_snapshot, SolveConfig};
@@ -23,6 +26,8 @@ struct CliArgs {
     verify_only: bool,
     seed: Option<u64>,
     early_stop: bool,
+    min_length: bool,
+    target_sets: Option<usize>,
 }
 
 const HELP_TEXT: &str = "\
@@ -39,6 +44,8 @@ OPTIONS:
     --verify-only               Verify existing output JSON against input JSON
     --seed <u64>                Fixed RNG seed for reproducible runs
     --early-stop                Stop Stage 2 on stagnation (V7-V10 behaviour) instead of using the full budget
+    --mode <max-sets|min-length> Optimization mode [default: max-sets]
+    --target-sets <N>           Target set count for --mode min-length
     -h, --help                  Print this help message
     -V, --version               Print version
 ";
@@ -55,6 +62,8 @@ where
     let mut verify_only = false;
     let mut seed: Option<u64> = None;
     let mut early_stop = false;
+    let mut min_length = false;
+    let mut target_sets: Option<usize> = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -105,6 +114,28 @@ where
             "--early-stop" => {
                 early_stop = true;
             }
+            "--mode" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--mode requires max-sets or min-length".to_string())?;
+                match val.as_str() {
+                    "max-sets" => min_length = false,
+                    "min-length" => min_length = true,
+                    _ => return Err(format!("unknown --mode value: {val}")),
+                }
+            }
+            "--target-sets" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--target-sets requires a positive integer".to_string())?;
+                let parsed: usize = val
+                    .parse()
+                    .map_err(|_| format!("invalid --target-sets value: {val}"))?;
+                if parsed == 0 {
+                    return Err("--target-sets must be >= 1".to_string());
+                }
+                target_sets = Some(parsed);
+            }
             "--seed" => {
                 let val = iter
                     .next()
@@ -138,6 +169,10 @@ where
         }
     };
 
+    if min_length && target_sets.is_none() {
+        return Err("--mode min-length requires --target-sets <N>".into());
+    }
+
     Ok(Some(CliArgs {
         mode,
         time_limit,
@@ -145,6 +180,8 @@ where
         verify_only,
         seed,
         early_stop,
+        min_length,
+        target_sets,
     }))
 }
 
@@ -176,6 +213,7 @@ fn main() -> ExitCode {
         time_limit_secs: cli.time_limit,
         seed: cli.seed.unwrap_or(2026_1211),
         early_stop: cli.early_stop,
+        target_sets: if cli.min_length { cli.target_sets } else { None },
     };
     run_solve_mode(&cli.mode, &cfg)
 }
@@ -390,6 +428,8 @@ mod tests {
                 verify_only: true,
                 seed: Some(42),
                 early_stop: false,
+                min_length: false,
+                target_sets: None,
             }
         );
     }
@@ -412,8 +452,28 @@ mod tests {
                 verify_only: false,
                 seed: None,
                 early_stop: false,
+                min_length: false,
+                target_sets: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_min_length_mode() {
+        let cli = parse_args(to_args(&[
+            "fabric-nest",
+            "--mode",
+            "min-length",
+            "--target-sets",
+            "5",
+            "in.json",
+            "out.json",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(cli.min_length);
+        assert_eq!(cli.target_sets, Some(5));
+        assert!(parse_args(to_args(&["fabric-nest", "--mode", "min-length", "a", "b"])).is_err());
     }
 
     #[test]

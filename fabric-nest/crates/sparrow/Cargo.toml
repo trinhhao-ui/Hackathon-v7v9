@@ -1,0 +1,30 @@
+[package]
+name = "sparrow"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+description = "State-of-the-art nesting heuristic for 2D irregular strip packing problems (vendored lib-only)"
+
+[dependencies]
+jagua-rs = { path = "../jagua-rs", features = ["spp"] }
+rand = "0.10"
+log = "0.4"
+anyhow = "1.0"
+ordered-float = "5.5"
+rayon = "1.12"
+numfmt = "1.2"
+rand_distr = "0.6"
+svg = "0.18"
+itertools = "0.15"
+serde = "1.0"
+serde_json = "1.0"
+tap = "1.0"
+slotmap = "1.1"
+float-cmp = "0.10"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+
+[features]
+live_svg = []
+only_final_svg = []
+simd = []
