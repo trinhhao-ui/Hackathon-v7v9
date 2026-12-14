@@ -31,8 +31,13 @@ impl ThreadBudget {
         } else if total <= 8 {
             (total / 2).clamp(2, 4)
         } else if total <= 13 {
-            // Preserve all 8 V11 Stage 2 WorkerKinds while keeping SOTA on 4 dedicated P-cores
-            (total - 8).clamp(2, 4)
+            if total_pieces <= 260 {
+                // FullSheet (`low75`) scales strongly up to 6 P-core workers
+                6.min(total - 4)
+            } else {
+                // Preserve all 8 V11 Stage 2 WorkerKinds while keeping SOTA on 4 dedicated P-cores
+                (total - 8).clamp(2, 4)
+            }
         } else {
             (total / 3).clamp(4, 6)
         };

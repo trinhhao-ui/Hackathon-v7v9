@@ -582,4 +582,46 @@ mod tests {
         };
         assert!(!piece_fits_sheet(&too_long, 6000.0, 1500.0, 1e-6));
     }
+
+    #[test]
+    fn geometric_upper_bound_zero_exceptions_across_all_datasets() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let baseline_path = root.join("tools").join("oracle_baseline.csv");
+        let mut oracle_map = std::collections::HashMap::new();
+        if let Ok(csv_text) = std::fs::read_to_string(&baseline_path) {
+            for line in csv_text.lines().skip(1) {
+                let cols: Vec<&str> = line.split(',').collect();
+                if cols.len() >= 8 {
+                    if let Ok(on) = cols[7].parse::<usize>() {
+                        oracle_map.insert(cols[0].to_string(), on);
+                    }
+                }
+            }
+        }
+        let mut checked = 0usize;
+        for dir_name in ["train", "holdout", "stress_tests", "adversarial_tests"] {
+            let dir = root.join(dir_name);
+            if !dir.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                    continue;
+                }
+                let prob = crate::io::read_problem(&p).unwrap();
+                let ub = strict_upper_bound_n(&prob);
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if let Some(&oracle_n) = oracle_map.get(fname) {
+                        assert!(
+                            ub >= oracle_n,
+                            "Task 7a violation on {fname}: strict_upper_bound_n={ub} < oracle_n={oracle_n}"
+                        );
+                    }
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked >= 1000, "expected >= 1000 dataset files checked, got {checked}");
+    }
 }

@@ -452,7 +452,7 @@ pub fn run_sota_tail_window_once(
     stop_flag: Arc<AtomicBool>,
 ) -> Option<(Vec<PlacedInstance>, Solution)> {
     let n_base = base_layout.len() / prep.pieces_per_set.max(1);
-    if n_target <= n_base {
+    if n_target < n_base {
         return None;
     }
     let extra_sets = n_target - n_base;
@@ -1113,7 +1113,7 @@ pub fn run_sota_early_campaign(
         return;
     }
     let sota_deadline = deadline
-        .checked_sub(Duration::from_millis(1200))
+        .checked_sub(Duration::from_millis(500))
         .unwrap_or(deadline);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let est_n = ((prep.n_max_strict as f64) * 0.85).round().max(1.0) as usize;
@@ -1161,6 +1161,7 @@ pub fn run_sota_early_campaign(
                             && assign_canonical_quotas(prep, &mut cur_base, n_tiled).is_ok()
                         {
                             let cur_n = hub.live_best_n();
+                            let mut tiled_verified = false;
                             if n_tiled > cur_n {
                                 if let Some((insts, sol)) = rescue_and_verify(
                                     prep,
@@ -1170,9 +1171,35 @@ pub fn run_sota_early_campaign(
                                 ) {
                                     hub.publish_verified(n_tiled, insts.clone(), sol);
                                     cur_base = insts;
+                                    tiled_verified = true;
+                                } else if !hub.stop_all.load(Ordering::Relaxed)
+                                    && Instant::now() + Duration::from_secs(2) < sota_deadline
+                                {
+                                    // Tail-Squeeze (`extra_sets = 0`): re-pack the last block of an
+                                    // overhanging `n_tiled` layout (e.g. 6028mm -> <=6000mm) before climbing!
+                                    let unfreeze = blk_pcs.clamp(55, 115);
+                                    let squeeze_dl = (Instant::now() + Duration::from_secs(7))
+                                        .min(sota_deadline);
+                                    if let Some((insts, sol)) = run_sota_tail_window_once(
+                                        prep,
+                                        &cur_base,
+                                        n_tiled,
+                                        unfreeze,
+                                        sota_threads,
+                                        base_seed.wrapping_add(31337 * (n_tiled as u64)),
+                                        squeeze_dl,
+                                        Arc::clone(&hub.stop_all),
+                                    ) {
+                                        hub.publish_verified(n_tiled, insts.clone(), sol);
+                                        cur_base = insts;
+                                        tiled_verified = true;
+                                    }
                                 }
+                            } else if layout_used_max_x(&cur_base) <= prep.problem.length + 1e-3 {
+                                tiled_verified = true;
                             }
-                            while !hub.stop_all.load(Ordering::Relaxed)
+                            while tiled_verified
+                                && !hub.stop_all.load(Ordering::Relaxed)
                                 && Instant::now() + Duration::from_secs(2) < sota_deadline
                             {
                                 let live_n = hub.live_best_n();
@@ -1212,9 +1239,10 @@ pub fn run_sota_early_campaign(
                 }
             }
         } else {
-            // Small / low75: wait for Stage 1C with non-zero `best_n` (or Stage 1 done), then FullSheet!
+            // Small / low75: wait for Stage 1C with substantial `best_n` (or Stage 1 done), then FullSheet!
             while !hub.stage1_done.load(Ordering::Acquire)
-                && !(hub.stage1c_done.load(Ordering::Acquire) && hub.live_best_n() > 0)
+                && !(hub.stage1c_done.load(Ordering::Acquire)
+                    && hub.live_best_n() * 2 >= prep.n_max_strict.max(2))
                 && !hub.stop_all.load(Ordering::Relaxed)
                 && Instant::now() + Duration::from_secs(2) < sota_deadline
             {
@@ -1305,7 +1333,7 @@ pub fn run_sota_campaign(
     }
     // Keep 1.2s safety margin before hard deadline so `sota_handle.join()` never triggers watchdog.
     let sota_deadline = deadline
-        .checked_sub(Duration::from_millis(1200))
+        .checked_sub(Duration::from_millis(500))
         .unwrap_or(deadline);
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let mut local_pool = seed_pool.clone();

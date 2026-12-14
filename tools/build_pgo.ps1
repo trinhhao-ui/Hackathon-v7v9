@@ -39,7 +39,7 @@ try {
 
     Write-Host "[2/4] Collecting PGO profiles on $ProfileFiles representative sets ($ProfileTimeSec s/file)..."
     $Bin = Join-Path $CrateDir "target\release\fabric-nest.exe"
-    $OutTmp = Join-Path $PgoDir "out"
+    $OutTmp = Join-Path $CrateDir "target\pgo-out"
     New-Item -ItemType Directory -Force -Path $OutTmp | Out-Null
 
     $StratCsv = Join-Path $RepoRoot "tools\ci_reference_strat120.csv"
@@ -51,7 +51,9 @@ try {
     }
 
     Write-Host "[3/4] Merging raw profile data with llvm-profdata..."
-    & $LlvmProfdata merge -o $MergedProf $PgoDir
+    $ProfrawFiles = Get-ChildItem -Path $PgoDir -Filter "*.profraw" | Select-Object -ExpandProperty FullName
+    if (-not $ProfrawFiles) { throw "No .profraw files generated in $PgoDir" }
+    & $LlvmProfdata merge -o $MergedProf $ProfrawFiles
     if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed" }
 
     Write-Host "[4/4] Building final PGO-optimized binary (profile-use + target-cpu=native)..."

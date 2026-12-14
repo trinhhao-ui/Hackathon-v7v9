@@ -8,6 +8,7 @@ pub mod constructive;
 pub mod lattice;
 pub mod loss;
 pub mod pair;
+pub mod policy;
 pub mod sota_bridge;
 pub mod sota_workers;
 pub mod sparrow;
@@ -840,7 +841,7 @@ pub fn solve_problem(problem: &Problem, cfg: &SolveConfig) -> SolveOutcome {
     let safe_secs = if cfg.time_limit_secs > 109.0 && cfg.time_limit_secs <= 120.5 {
         109.0
     } else if cfg.time_limit_secs >= 10.0 {
-        (cfg.time_limit_secs - 1.4).max(1.0)
+        (cfg.time_limit_secs - 1.5).max(1.0)
     } else {
         cfg.time_limit_secs.max(0.2)
     };
