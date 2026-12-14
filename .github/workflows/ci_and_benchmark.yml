@@ -29,7 +29,7 @@ on:
           - full
           - stress
           - adversarial
-        default: "strat120"
+        default: "full"
       time_limit:
         description: "Per-test time limit in seconds (105 for contest benchmark)"
         required: false
@@ -156,7 +156,7 @@ jobs:
           PY
 
   benchmark-shard:
-    name: "Benchmark (${{ inputs.subset || 'strat120' }}) Shard ${{ matrix.shard }}/20"
+    name: "Benchmark (${{ inputs.subset || 'full' }}) Shard ${{ matrix.shard }}/20"
     needs: quick-verify
     runs-on: ubuntu-latest
     strategy:
@@ -183,7 +183,7 @@ jobs:
       - name: Select subset & run shard ${{ matrix.shard }}/20
         run: |
           SUBSET="${{ inputs.subset }}"
-          SUBSET="${SUBSET:-strat120}"
+          SUBSET="${SUBSET:-full}"
           TL="${{ inputs.time_limit }}"
           TL="${TL:-105}"
           IN_DIR="/tmp/bench_in"
@@ -221,7 +221,7 @@ jobs:
           retention-days: 7
 
   aggregate-report:
-    name: "Aggregate Floor-80% & Non-Regression Report (${{ inputs.subset || 'strat120' }})"
+    name: "Aggregate Floor-80% & Non-Regression Report (${{ inputs.subset || 'full' }})"
     needs: benchmark-shard
     runs-on: ubuntu-latest
     steps:
@@ -237,7 +237,7 @@ jobs:
       - name: Generate Floor-80% & Baseline comparison report
         run: |
           SUBSET="${{ inputs.subset }}"
-          SUBSET="${SUBSET:-strat120}"
+          SUBSET="${SUBSET:-full}"
           MERGED="/tmp/v10_${SUBSET}_results"
           IN_DIR="/tmp/bench_in"
           mkdir -p "$MERGED/json" "$MERGED/images"
@@ -306,8 +306,8 @@ jobs:
       - name: Upload merged results zip
         uses: actions/upload-artifact@v4
         with:
-          name: v10-${{ inputs.subset || 'strat120' }}-results
-          path: /tmp/v10_${{ inputs.subset || 'strat120' }}_results.zip
+          name: v10-${{ inputs.subset || 'full' }}-results
+          path: /tmp/v10_${{ inputs.subset || 'full' }}_results.zip
           retention-days: 14
 
       - name: Enforce V11 per-stratum non-regression gate
